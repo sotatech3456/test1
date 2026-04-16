@@ -1,0 +1,287 @@
+#include "raylib.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define SCREEN_WIDTH 1280
+#define SCREEN_HEIGHT 720
+#define GUIDE_LENGTH 1800.0f
+#define SLIDE_RANGE 850.0f
+#define DEG2RAD_F (PI / 180.0f)
+
+typedef enum GamePhase {
+    PHASE_AIM,
+    PHASE_SLIDE,
+    PHASE_RESULT
+} GamePhase;
+
+typedef struct Strawberry {
+    Vector2 center;
+    float radius;
+    float rotation;
+} Strawberry;
+
+typedef struct RoundResult {
+    bool success;
+    bool stemHit;
+    bool bodySafe;
+    float score;
+    float stemDistance;
+    float bodyDistance;
+    Vector2 cutPoint;
+} RoundResult;
+
+static float Clamp01(float value) {
+    if (value < 0.0f) return 0.0f;
+    if (value > 1.0f) return 1.0f;
+    return value;
+}
+
+static Vector2 V2Add(Vector2 a, Vector2 b) {
+    return (Vector2){a.x + b.x, a.y + b.y};
+}
+
+static Vector2 V2Sub(Vector2 a, Vector2 b) {
+    return (Vector2){a.x - b.x, a.y - b.y};
+}
+
+static Vector2 V2Scale(Vector2 v, float scale) {
+    return (Vector2){v.x * scale, v.y * scale};
+}
+
+static Vector2 RotateVector(Vector2 v, float degrees) {
+    float radians = degrees * DEG2RAD_F;
+    float c = cosf(radians);
+    float s = sinf(radians);
+    return (Vector2){v.x * c - v.y * s, v.x * s + v.y * c};
+}
+
+static Vector2 GetDirectionFromAngle(float degrees) {
+    float radians = degrees * DEG2RAD_F;
+    return (Vector2){cosf(radians), sinf(radians)};
+}
+
+static Vector2 GetNormal(Vector2 direction) {
+    return (Vector2){-direction.y, direction.x};
+}
+
+static float SignedDistanceToLine(Vector2 point, Vector2 linePoint, Vector2 normal) {
+    return (point.x - linePoint.x) * normal.x + (point.y - linePoint.y) * normal.y;
+}
+
+static Vector2 ProjectPointToLine(Vector2 point, Vector2 linePoint, Vector2 normal) {
+    float distance = SignedDistanceToLine(point, linePoint, normal);
+    return (Vector2){point.x - normal.x * distance, point.y - normal.y * distance};
+}
+
+static void ResetStrawberry(Strawberry *berry) {
+    berry->center = (Vector2){
+        GetRandomValue(250, 820),
+        GetRandomValue(180, 520)
+    };
+    berry->radius = (float)GetRandomValue(58, 78);
+    berry->rotation = (float)GetRandomValue(-35, 35);
+}
+
+static Vector2 GetStemCenter(const Strawberry *berry) {
+    Vector2 localOffset = {0.0f, -berry->radius * 0.92f};
+    Vector2 rotated = RotateVector(localOffset, berry->rotation);
+    return V2Add(berry->center, rotated);
+}
+
+static void DrawStrawberryBody(const Strawberry *berry) {
+    DrawCircleV(berry->center, berry->radius, RED);
+    DrawCircleLines((int)berry->center.x, (int)berry->center.y, berry->radius, MAROON);
+    DrawCircleSector(berry->center, berry->radius * 1.03f, 205.0f + berry->rotation, 335.0f + berry->rotation, 48, RED);
+
+    for (int i = 0; i < 18; i++) {
+        float px = (float)GetRandomValue(-70, 70) / 100.0f;
+        float py = (float)GetRandomValue(-85, 85) / 100.0f;
+        Vector2 local = {px * berry->radius * 0.65f, py * berry->radius * 0.78f};
+        Vector2 seed = V2Add(berry->center, RotateVector(local, berry->rotation));
+        DrawCircleV(seed, 3.5f, GOLD);
+    }
+}
+
+static void DrawStem(const Strawberry *berry, bool detached, Vector2 detachedOffset) {
+    Vector2 stemCenter = GetStemCenter(berry);
+    if (detached) {
+        stemCenter = V2Add(stemCenter, detachedOffset);
+    }
+
+    float stemRotation = berry->rotation;
+    DrawRectanglePro(
+        (Rectangle){stemCenter.x, stemCenter.y + 8.0f, berry->radius * 0.42f, berry->radius * 0.2f},
+        (Vector2){berry->radius * 0.21f, berry->radius * 0.1f},
+        stemRotation,
+        DARKGREEN
+    );
+
+    for (int i = -1; i <= 1; i++) {
+        Vector2 leafOffset = RotateVector((Vector2){(float)i * berry->radius * 0.18f, 0.0f}, stemRotation);
+        DrawPoly(V2Add(stemCenter, leafOffset), 3, berry->radius * 0.32f, stemRotation + 90.0f + i * 25.0f, GREEN);
+    }
+}
+
+static RoundResult EvaluateCut(const Strawberry *berry, Vector2 linePoint, Vector2 direction, Vector2 normal) {
+    RoundResult result = {0};
+    Vector2 stemCenter = GetStemCenter(berry);
+
+    float stemDistance = fabsf(SignedDistanceToLine(stemCenter, linePoint, normal));
+    float bodyDistance = fabsf(SignedDistanceToLine(berry->center, linePoint, normal));
+
+    bool stemHit = stemDistance <= berry->radius * 0.24f;
+    bool bodySafe = bodyDistance >= berry->radius * 0.72f;
+
+    Vector2 toStem = V2Sub(stemCenter, berry->center);
+    float stemAlongCut = fabsf(toStem.x * direction.x + toStem.y * direction.y);
+    bool passesAcrossTop = stemAlongCut <= berry->radius * 0.42f;
+
+    float stemAccuracy = Clamp01(1.0f - stemDistance / (berry->radius * 0.24f + 0.001f));
+    float bodySafety = Clamp01((bodyDistance - berry->radius * 0.72f) / (berry->radius * 0.6f + 0.001f));
+    float angleMatch = Clamp01(1.0f - fabsf(direction.y) * 0.35f);
+
+    result.stemHit = stemHit && passesAcrossTop;
+    result.bodySafe = bodySafe;
+    result.success = result.stemHit && result.bodySafe;
+    result.stemDistance = stemDistance;
+    result.bodyDistance = bodyDistance;
+    result.cutPoint = ProjectPointToLine(stemCenter, linePoint, normal);
+    result.score = 100.0f * (0.55f * stemAccuracy + 0.30f * bodySafety + 0.15f * angleMatch);
+
+    if (!passesAcrossTop) {
+        result.score *= 0.65f;
+    }
+    if (!result.success) {
+        result.score *= 0.45f;
+    }
+
+    return result;
+}
+
+int main(void) {
+    InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "Ichigo Stem Cutter");
+    SetTargetFPS(60);
+    srand((unsigned int)time(NULL));
+
+    Strawberry berry = {0};
+    ResetStrawberry(&berry);
+
+    GamePhase phase = PHASE_AIM;
+    RoundResult result = {0};
+
+    Vector2 pivot = {SCREEN_WIDTH - 90.0f, SCREEN_HEIGHT / 2.0f};
+    float angle = -65.0f;
+    float angleSpeed = 95.0f;
+    float minAngle = -78.0f;
+    float maxAngle = 78.0f;
+    float slide = -SLIDE_RANGE;
+    float slideSpeed = 520.0f;
+    float resultTimer = 0.0f;
+
+    while (!WindowShouldClose()) {
+        float dt = GetFrameTime();
+
+        if (phase == PHASE_AIM) {
+            angle += angleSpeed * dt;
+            if (angle > maxAngle) {
+                angle = maxAngle;
+                angleSpeed *= -1.0f;
+            }
+            if (angle < minAngle) {
+                angle = minAngle;
+                angleSpeed *= -1.0f;
+            }
+
+            if (IsKeyPressed(KEY_SPACE) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                phase = PHASE_SLIDE;
+                slide = -SLIDE_RANGE;
+            }
+        } else if (phase == PHASE_SLIDE) {
+            slide += slideSpeed * dt;
+            if (slide > SLIDE_RANGE) {
+                slide = SLIDE_RANGE;
+                slideSpeed *= -1.0f;
+            }
+            if (slide < -SLIDE_RANGE) {
+                slide = -SLIDE_RANGE;
+                slideSpeed *= -1.0f;
+            }
+
+            if (IsKeyPressed(KEY_SPACE) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                Vector2 direction = GetDirectionFromAngle(angle);
+                Vector2 normal = GetNormal(direction);
+                Vector2 linePoint = V2Add(pivot, V2Scale(normal, slide));
+                result = EvaluateCut(&berry, linePoint, direction, normal);
+                phase = PHASE_RESULT;
+                resultTimer = 0.0f;
+            }
+        } else if (phase == PHASE_RESULT) {
+            resultTimer += dt;
+            if (IsKeyPressed(KEY_R)) {
+                ResetStrawberry(&berry);
+                phase = PHASE_AIM;
+                angle = -65.0f;
+                angleSpeed = fabsf(angleSpeed);
+                slide = -SLIDE_RANGE;
+                slideSpeed = fabsf(slideSpeed);
+            }
+        }
+
+        Vector2 direction = GetDirectionFromAngle(angle);
+        Vector2 normal = GetNormal(direction);
+        Vector2 linePoint = V2Add(pivot, V2Scale(normal, slide));
+        Vector2 lineStart = V2Sub(linePoint, V2Scale(direction, GUIDE_LENGTH));
+        Vector2 lineEnd = V2Add(linePoint, V2Scale(direction, GUIDE_LENGTH));
+
+        BeginDrawing();
+        ClearBackground((Color){255, 245, 230, 255});
+
+        DrawRectangle(0, SCREEN_HEIGHT - 110, SCREEN_WIDTH, 110, (Color){245, 225, 195, 255});
+        DrawCircleV(pivot, 12.0f, DARKGRAY);
+        DrawLineEx(pivot, V2Add(pivot, V2Scale(direction, 95.0f)), 5.0f, GRAY);
+
+        bool detached = phase == PHASE_RESULT && result.success;
+        Vector2 detachedOffset = {0.0f, -45.0f * Clamp01(resultTimer * 1.8f)};
+
+        DrawStrawberryBody(&berry);
+        DrawStem(&berry, detached, detachedOffset);
+
+        Color lineColor = SKYBLUE;
+        if (phase == PHASE_SLIDE) lineColor = ORANGE;
+        if (phase == PHASE_RESULT) lineColor = result.success ? GREEN : RED;
+        DrawLineEx(lineStart, lineEnd, 4.0f, lineColor);
+
+        Vector2 stemCenter = GetStemCenter(&berry);
+        DrawCircleLines((int)stemCenter.x, (int)stemCenter.y, berry.radius * 0.24f, DARKGREEN);
+
+        DrawText("ICHIGO STEM CUTTER", 40, 32, 34, MAROON);
+        DrawText("SPACE or Left Click: decide angle / cut timing", 40, 76, 24, BROWN);
+
+        if (phase == PHASE_AIM) {
+            DrawText("Phase 1: stop the rotating line and choose the cutting angle.", 40, 120, 26, DARKGRAY);
+        } else if (phase == PHASE_SLIDE) {
+            DrawText("Phase 2: the line slides in parallel. Stop it where only the stem gets cut.", 40, 120, 26, DARKGRAY);
+        } else {
+            DrawText(result.success ? "Success! The stem was cut cleanly." : "Miss! The cut hit too much fruit or missed the stem.", 40, 120, 26, result.success ? DARKGREEN : MAROON);
+            DrawText("Press R to start a new strawberry.", 40, 154, 24, DARKGRAY);
+        }
+
+        DrawRectangleRounded((Rectangle){40, SCREEN_HEIGHT - 180, 420, 120}, 0.2f, 10, Fade(WHITE, 0.82f));
+        DrawText(TextFormat("Angle: %.1f deg", angle), 60, SCREEN_HEIGHT - 160, 24, BLACK);
+        DrawText(TextFormat("Stem distance: %.1f", result.stemDistance), 60, SCREEN_HEIGHT - 128, 22, BLACK);
+        DrawText(TextFormat("Body distance: %.1f", result.bodyDistance), 60, SCREEN_HEIGHT - 98, 22, BLACK);
+        DrawText(TextFormat("Score: %.0f", result.score), 60, SCREEN_HEIGHT - 68, 22, BLACK);
+
+        DrawRectangleRounded((Rectangle){SCREEN_WIDTH - 350, 32, 290, 120}, 0.2f, 10, Fade(WHITE, 0.82f));
+        DrawText("Goal", SCREEN_WIDTH - 320, 48, 28, DARKGREEN);
+        DrawText("Hit the green stem zone", SCREEN_WIDTH - 320, 84, 22, BLACK);
+        DrawText("Keep distance from the fruit body", SCREEN_WIDTH - 320, 112, 22, BLACK);
+
+        EndDrawing();
+    }
+
+    CloseWindow();
+    return 0;
+}
